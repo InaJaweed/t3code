@@ -103,6 +103,18 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("packaged ELF s
         await expect(
           afterPack({ appOutDir: app, electronPlatformName: "linux", targets: [deb] }),
         ).rejects.toThrow(/helper.*GLIBC_2\.40.*2\.39/s);
+        const previousCeiling = process.env.T3CODE_LINUX_GLIBC_CEILING;
+        try {
+          process.env.T3CODE_LINUX_GLIBC_CEILING = "2.43";
+          expect(await scanGlibcNeeds(app)).toEqual({ minimum: "2.40", elfCount: 3 });
+          process.env.T3CODE_LINUX_GLIBC_CEILING = "invalid";
+          await expect(scanGlibcNeeds(app)).rejects.toThrow(
+            /Invalid T3CODE_LINUX_GLIBC_CEILING: invalid/,
+          );
+        } finally {
+          if (previousCeiling === undefined) delete process.env.T3CODE_LINUX_GLIBC_CEILING;
+          else process.env.T3CODE_LINUX_GLIBC_CEILING = previousCeiling;
+        }
         await NodeFSP.writeFile(NodePath.join(native, "helper"), Buffer.from("\x7fELFbroken"));
         await expect(scanGlibcNeeds(app)).rejects.toThrow(/helper/);
       } finally {

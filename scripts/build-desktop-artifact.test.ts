@@ -417,6 +417,31 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it.effect(
+    "skips the Linux deb target according to T3CODE_LINUX_SKIP_DEB and rejects invalid values",
+    () =>
+      Effect.gen(function* () {
+        const targetsFor = (env: Record<string, string>) =>
+          createBuildConfig("linux", "AppImage", "0.0.37", false, false, undefined, undefined).pipe(
+            Effect.map((config) => (config.linux as { target: ReadonlyArray<string> }).target),
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          );
+
+        assert.deepEqual(yield* targetsFor({}), ["AppImage", "deb"]);
+        assert.deepEqual(yield* targetsFor({ T3CODE_LINUX_SKIP_DEB: "0" }), ["AppImage", "deb"]);
+        assert.deepEqual(yield* targetsFor({ T3CODE_LINUX_SKIP_DEB: "false" }), [
+          "AppImage",
+          "deb",
+        ]);
+        assert.deepEqual(yield* targetsFor({ T3CODE_LINUX_SKIP_DEB: "1" }), ["AppImage"]);
+        assert.deepEqual(yield* targetsFor({ T3CODE_LINUX_SKIP_DEB: "true" }), ["AppImage"]);
+        assert.deepEqual(yield* targetsFor({ T3CODE_LINUX_SKIP_DEB: "yes" }), ["AppImage"]);
+
+        const invalidExit = yield* Effect.exit(targetsFor({ T3CODE_LINUX_SKIP_DEB: "maybe" }));
+        assert.isTrue(Exit.isFailure(invalidExit));
+      }),
+  );
+
   // pnpm writes "set this to true or false" placeholders into allowBuilds when a
   // tarball changes. pnpm ignores them, but the release build decode rejects them.
   it.effect("decodes the repo allowBuilds and every file: tarball it names exists", () =>
