@@ -1310,7 +1310,10 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
 });
 
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({
+    /** When true, also collect thermal and GPU/VRAM telemetry (used by Machine Load). */
+    includeSensors: Schema.optionalKey(Schema.Boolean),
+  }),
   success: HostResourcesSnapshot,
   error: EnvironmentAuthorizationError,
 });

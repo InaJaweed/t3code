@@ -447,8 +447,8 @@ const makeLayerConfigSources = () => {
     PairingGrantStore.layer,
     Layer.succeed(
       HostResources.HostResources,
-      HostResources.HostResources.of({
-        read: Effect.succeed({
+      (() => {
+        const read = Effect.succeed({
           sampledAt: 0,
           cpuUtilization: null,
           cpuCount: 1,
@@ -456,10 +456,14 @@ const makeLayerConfigSources = () => {
           totalMemoryBytes: 0,
           diskFreeBytes: null,
           diskTotalBytes: null,
-        }),
-        pressure: Stream.never,
-        readPressure: Effect.succeed(CALM_HOST_PRESSURE),
-      }),
+        });
+        return HostResources.HostResources.of({
+          read,
+          readWithSensors: read,
+          pressure: Stream.never,
+          readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+        });
+      })(),
     ),
     Layer.succeed(
       UsageLimitSources.UsageLimitSources,

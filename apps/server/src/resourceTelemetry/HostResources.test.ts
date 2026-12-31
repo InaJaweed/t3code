@@ -3,19 +3,30 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import { hostPressureWarningKinds } from "@t3tools/contracts/resourceTelemetry";
 import * as AgentScope from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Config from "../config.ts";
+import * as DesktopTelemetryReceiver from "./DesktopTelemetryReceiver.ts";
 import * as HostResources from "./HostResources.ts";
+import {
+  extractDesktopThermal,
+  parseDarwinIoAccelerator,
+  parseNvidiaSmiCsv,
+  pickLinuxHwmonThermal,
+  pickLinuxThermalZone,
+} from "./hostSensors.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 import * as WindowsFixedDrives from "./windowsFixedDrives.ts";
 
@@ -1298,5 +1309,749 @@ describe("HostResources pressure on macOS", () => {
         "none",
       ]);
     }).pipe(Effect.provide(layerDarwin({ memoryPressureLevel: answersOnce(4) }))),
+  );
+});
+
+describe("hostSensors pure parsers", () => {
+  it("selects dedicated Linux hwmon CPU package over EC and excluded sensors", () => {
+    const selected = pickLinuxHwmonThermal([
+      {
+        name: "macsmc_hwmon",
+        temps: [{ label: "SMC TVMR", millidegreesC: 112_113 }],
+      },
+      {
+        name: "nvme",
+        temps: [{ label: "Composite", millidegreesC: 48_000 }],
+      },
+      {
+        name: "thinkpad",
+        temps: [
+          { label: "CPU", millidegreesC: 58_000 },
+          { label: "Ambient", millidegreesC: 35_000 },
+        ],
+      },
+      {
+        name: "coretemp",
+        temps: [
+          { label: "Core 0", millidegreesC: 61_000 },
+          {
+            label: "Package id 0",
+            millidegreesC: 64_500,
+            path: "/sys/class/hwmon/hwmon1/temp1_input",
+          },
+          {
+            label: "Package id 1",
+            millidegreesC: 61_000,
+            path: "/sys/class/hwmon/hwmon2/temp1_input",
+          },
+          { label: "Bogus", millidegreesC: 0 },
+        ],
+      },
+    ]);
+
+    expect(selected?.reading).toEqual({
+      temperatureCelsius: 64.5,
+      label: "Package id 0",
+    });
+    expect(selected?.targets).toHaveLength(2);
+
+    // On AMD CPUs with a fan-control offset, Tdie (real temp) must beat Tctl (offset temp).
+    expect(
+      pickLinuxHwmonThermal([
+        {
+          name: "k10temp",
+          temps: [
+            { label: "Tctl", millidegreesC: 87_000 },
+            { label: "Tdie", millidegreesC: 60_000 },
+          ],
+        },
+      ])?.reading,
+    ).toEqual({
+      temperatureCelsius: 60,
+      label: "Tdie",
+    });
+  });
+
+  it("falls back to Linux thermal zones preferring cpu-die-thermal over acpitz and excluding battery/gpu", () => {
+    const selected = pickLinuxThermalZone([
+      { type: "macsmc-battery", millidegreesC: 31_000 },
+      { type: "gpu0-thermal", millidegreesC: 72_000 },
+      { type: "acpitz", millidegreesC: 45_000 },
+      { type: "cpu-die-thermal", millidegreesC: 64_765 },
+    ]);
+
+    expect(selected?.reading).toEqual({
+      temperatureCelsius: 64.8,
+      label: "cpu-die-thermal",
+    });
+
+    expect(
+      pickLinuxThermalZone([
+        { type: "x86_pkg_temp", millidegreesC: 0 },
+        { type: "x86_pkg_temp", millidegreesC: 180_000 },
+      ]),
+    ).toBeNull();
+  });
+
+  it("parses nvidia-smi CSV output and drops unreadable rows", () => {
+    const gpus = parseNvidiaSmiCsv(
+      [
+        "NVIDIA GeForce RTX 4090, 42, 8192, 24576, 68",
+        "NVIDIA GeForce RTX 4090, [N/A], 1024, 24576, [Not Supported]",
+        "Unreadable Card, [N/A], [N/A], [N/A], [N/A]",
+      ].join("\n"),
+    );
+
+    expect(gpus).toEqual([
+      {
+        name: "NVIDIA GeForce RTX 4090",
+        utilization: 0.42,
+        memoryUsedBytes: 8192 * MiB,
+        memoryTotalBytes: 24576 * MiB,
+        temperatureCelsius: 68,
+      },
+      {
+        name: "NVIDIA GeForce RTX 4090",
+        utilization: null,
+        memoryUsedBytes: 1024 * MiB,
+        memoryTotalBytes: 24576 * MiB,
+      },
+    ]);
+  });
+
+  it("parses macOS ioreg IOAccelerator blocks independently for Apple Silicon and discrete GPUs", () => {
+    const ioregOutput = [
+      "+-o AGXAcceleratorG14X  <class AGXAcceleratorG14X, id 0x100000400, registered>",
+      "    {",
+      '      "IOClass" = "AGXAcceleratorG14X"',
+      '      "model" = "Apple M2 Max"',
+      '      "PerformanceStatistics" = {"Device Utilization %"=23,"In use system memory"=2147483648,"Alloc system memory"=4294967296}',
+      "    }",
+      "+-o AMDRadeonX6000_AMDRadeonX6000  <class AMDRadeonX6000, id 0x100000500, registered>",
+      "    {",
+      '      "IOClass" = "AMDRadeonX6000"',
+      '      "model" = "AMD Radeon Pro 5500M"',
+      '      "VRAM,totalMB" = 8192',
+      '      "PerformanceStatistics" = {"Device Utilization %"=65,"vramUsedBytes"=3221225472}',
+      "    }",
+    ].join("\n");
+
+    expect(parseDarwinIoAccelerator(ioregOutput)).toEqual([
+      {
+        name: "Apple M2 Max",
+        utilization: 0.23,
+        memoryUsedBytes: 2 * GiB,
+        memoryTotalBytes: null,
+        unifiedMemory: true,
+      },
+      {
+        name: "AMD Radeon Pro 5500M",
+        utilization: 0.65,
+        memoryUsedBytes: 3 * GiB,
+        memoryTotalBytes: 8 * GiB,
+      },
+    ]);
+  });
+
+  it("extracts fresh macOS desktop thermalState/speedLimitPercent and discards stale samples", () => {
+    const now = DateTime.makeUnsafe(1_700_000_000_000);
+    const fresh = extractDesktopThermal({
+      version: 1,
+      type: "desktopTelemetry",
+      sequence: 1,
+      sampledAtUnixMs: 1_700_000_000_000,
+      electronPid: 100,
+      power: {
+        source: "electron-main",
+        idle: "false",
+        idleSeconds: 0,
+        locked: "false",
+        suspended: false,
+        onBattery: "false",
+        lowPowerMode: "false",
+        thermalState: "serious",
+        stale: false,
+        updatedAt: now,
+      },
+      speedLimitPercent: Option.some(75),
+      electronProcesses: [],
+    });
+    expect(fresh).toEqual({
+      temperatureCelsius: null,
+      thermalState: "serious",
+      speedLimitPercent: 75,
+    });
+
+    const stale = extractDesktopThermal({
+      version: 1,
+      type: "desktopTelemetry",
+      sequence: 2,
+      sampledAtUnixMs: 1_700_000_000_000,
+      electronPid: 100,
+      power: {
+        source: "electron-main",
+        idle: "false",
+        idleSeconds: 0,
+        locked: "false",
+        suspended: false,
+        onBattery: "false",
+        lowPowerMode: "false",
+        thermalState: "critical",
+        stale: true,
+        updatedAt: now,
+      },
+      speedLimitPercent: Option.some(50),
+      electronProcesses: [],
+    });
+    expect(stale).toBeNull();
+  });
+});
+
+describe("HostResources.readWithSensors", () => {
+  it.effect(
+    "reads Linux thermal + AMD DRM sysfs (including >16 unsorted cores) and skips suspended NVIDIA dGPUs",
+    () => {
+      let nvidiaSpawns = 0;
+      const coreInputs = Array.from({ length: 20 }, (_, idx) => `temp${idx + 2}_input`).reverse();
+      const dirs: Record<string, ReadonlyArray<string>> = {
+        "/sys/class/hwmon": ["hwmon0", "hwmon1"],
+        "/sys/class/hwmon/hwmon1": ["name", ...coreInputs, "temp1_input", "temp1_label"],
+        "/sys/class/drm": ["card0", "card1", "card0-DP-1"],
+        "/sys/class/drm/card0/device/hwmon": ["hwmon2", "hwmon3"],
+        "/sys/class/drm/card0/device/hwmon/hwmon2": ["temp1_input"],
+        "/sys/class/drm/card0/device/hwmon/hwmon3": ["temp2_input", "temp2_label"],
+      };
+      const files: Record<string, string> = {
+        "/proc/self/cgroup": "0::/t3.slice/server.scope\n",
+        "/proc/meminfo": `MemTotal: ${4 * 1024 * 1024} kB\nMemAvailable: ${2 * 1024 * 1024} kB\n`,
+        "/sys/class/hwmon/hwmon0/name": "nvme\n",
+        "/sys/class/hwmon/hwmon1/name": "coretemp\n",
+        ...Object.fromEntries(
+          coreInputs.map((name) => [`/sys/class/hwmon/hwmon1/${name}`, "55000\n"]),
+        ),
+        "/sys/class/hwmon/hwmon1/temp1_input": "67200\n",
+        "/sys/class/hwmon/hwmon1/temp1_label": "Package id 0\n",
+        "/sys/class/drm/card0/device/vendor": "0x1002\n",
+        "/sys/class/drm/card0/device/power/runtime_status": "suspended\n",
+        "/sys/class/drm/card0/device/product_name": "AMD Radeon RX 7900 XTX\n",
+        "/sys/class/drm/card0/device/gpu_busy_percent": "38\n",
+        "/sys/class/drm/card0/device/mem_info_vram_used": `${6 * GiB}\n`,
+        "/sys/class/drm/card0/device/mem_info_vram_total": `${24 * GiB}\n`,
+        "/sys/class/drm/card0/device/hwmon/hwmon2/temp1_input": "45000\n",
+        "/sys/class/drm/card0/device/hwmon/hwmon3/temp2_input": "59000\n",
+        "/sys/class/drm/card0/device/hwmon/hwmon3/temp2_label": "edge\n",
+        "/sys/class/drm/card1/device/vendor": "0x10de\n",
+        "/sys/class/drm/card1/device/power/runtime_status": "suspended\n",
+      };
+      let amdSensorReadsWhileSuspended = 0;
+
+      const layer = HostResources.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            FileSystem.layerNoop({
+              exists: (path) => Effect.succeed(path === "/usr/bin/nvidia-smi"),
+              readDirectory: (path) =>
+                dirs[path]
+                  ? Effect.succeed([...dirs[path]])
+                  : Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "NotFound",
+                        module: "FileSystem",
+                        method: "readDirectory",
+                        pathOrDescriptor: path,
+                      }),
+                    ),
+              readFileString: (path) => {
+                if (
+                  files["/sys/class/drm/card0/device/power/runtime_status"] === "suspended\n" &&
+                  path.startsWith("/sys/class/drm/card0/device/") &&
+                  !path.endsWith("/vendor") &&
+                  !path.endsWith("/power/runtime_status")
+                ) {
+                  amdSensorReadsWhileSuspended++;
+                }
+                return path in files
+                  ? Effect.succeed(files[path]!)
+                  : Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "NotFound",
+                        module: "FileSystem",
+                        method: "readFileString",
+                        pathOrDescriptor: path,
+                      }),
+                    );
+              },
+            }),
+            Layer.succeed(HostProcess.Platform, "linux"),
+            makeHostProbes().layer,
+            NativeTelemetryClient.layerTest(),
+            layerConfig,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => {
+                nvidiaSpawns++;
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "ChildProcess",
+                    method: "spawn",
+                    pathOrDescriptor: "nvidia-smi",
+                  }),
+                );
+              }),
+            ),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const host = yield* HostResources.HostResources;
+        // Ordinary read must not run thermal or GPU probes.
+        const baseFiber = yield* Effect.forkChild(host.read);
+        yield* TestClock.adjust("200 millis");
+        const base = yield* Fiber.join(baseFiber);
+        expect(base.thermal).toBeUndefined();
+        expect(base.gpus).toBeUndefined();
+        expect(nvidiaSpawns).toBe(0);
+
+        // Enriched read finds Package id 0 despite >16 unsorted cores and leaves both suspended GPUs asleep.
+        const whileSuspended = yield* host.readWithSensors;
+        expect(whileSuspended.thermal).toEqual({ temperatureCelsius: 67.2, label: "Package id 0" });
+        expect(whileSuspended.gpus).toBeUndefined();
+        expect(amdSensorReadsWhileSuspended).toBe(0);
+        expect(nvidiaSpawns).toBe(0);
+
+        // Once the AMD GPU resumes, its VRAM + ranked `edge` hwmon temp are discovered immediately on the active poll,
+        // while the suspended NVIDIA dGPU still never spawns nvidia-smi.
+        files["/sys/class/drm/card0/device/power/runtime_status"] = "active\n";
+        files["/sys/class/hwmon/hwmon1/temp1_input"] = "70400\n";
+        yield* TestClock.adjust("10 seconds");
+        const resumed = yield* host.readWithSensors;
+        expect(resumed.thermal?.temperatureCelsius).toBe(70.4);
+        expect(resumed.gpus).toEqual([
+          {
+            name: "AMD Radeon RX 7900 XTX",
+            utilization: 0.38,
+            memoryUsedBytes: 6 * GiB,
+            memoryTotalBytes: 24 * GiB,
+            temperatureCelsius: 59,
+          },
+        ]);
+        expect(nvidiaSpawns).toBe(0);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "bounds oversized nvidia-smi stdout and returns CPU/memory when a probe stalls unkillably",
+    () => {
+      let spawns = 0;
+      let stallNext = false;
+      const encoder = new TextEncoder();
+      const oversizedFirstLine = encoder.encode("NVIDIA GeForce RTX 4090, 42, 8192, 24576, 68\n");
+      const bigFiller = new Uint8Array(40_000).fill(0x20);
+
+      const layer = HostResources.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            FileSystem.layerNoop({
+              exists: (path) => Effect.succeed(path === "/usr/lib/wsl/lib/nvidia-smi"),
+              readDirectory: () => Effect.succeed([]),
+              readFileString: () =>
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: "",
+                  }),
+                ),
+            }),
+            Layer.succeed(HostProcess.Platform, "linux"),
+            makeHostProbes().layer,
+            NativeTelemetryClient.layerTest(),
+            layerConfig,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => {
+                spawns++;
+                const stalled = stallNext;
+                const handle = ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(4242),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  exitStatus: Effect.succeed({
+                    _tag: "Exited" as const,
+                    code: ChildProcessSpawner.ExitCode(0),
+                  }),
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
+                  unref: Effect.succeed(Effect.void),
+                  stdin: Sink.drain,
+                  stdout: stalled
+                    ? Stream.fromEffect(Effect.never)
+                    : Stream.make(oversizedFirstLine, bigFiller, bigFiller, bigFiller),
+                  stderr: Stream.empty,
+                  all: Stream.empty,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                });
+                // Simulate an unkillable D-state subprocess whose cleanup finalizer never resolves.
+                return stalled
+                  ? Effect.acquireRelease(Effect.succeed(handle), () => Effect.never)
+                  : Effect.succeed(handle);
+              }),
+            ),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const host = yield* HostResources.HostResources;
+        const firstFiber = yield* Effect.forkChild(host.readWithSensors);
+        yield* TestClock.adjust("200 millis");
+        const first = yield* Fiber.join(firstFiber);
+        expect(spawns).toBe(1);
+        expect(first.gpus).toEqual([
+          {
+            name: "NVIDIA GeForce RTX 4090",
+            utilization: 0.42,
+            memoryUsedBytes: 8192 * MiB,
+            memoryTotalBytes: 24576 * MiB,
+            temperatureCelsius: 68,
+          },
+        ]);
+
+        // Advance past cache TTL and simulate an unkillable stalled subprocess; readWithSensors
+        // must still return CPU/memory after the 1.5s timeout without piling up stuck probes.
+        stallNext = true;
+        yield* TestClock.adjust("6 seconds");
+        const stalledFiber = yield* Effect.forkChild(host.readWithSensors);
+        yield* TestClock.adjust("1500 millis");
+        const stalled = yield* Fiber.join(stalledFiber);
+        expect(spawns).toBe(2);
+        expect(stalled.cpuCount).toBe(8);
+        expect(stalled.totalMemoryBytes).toBe(4 * GiB);
+        expect(stalled.gpus).toBeUndefined();
+
+        // Even after transient backoff expires, the stuck in-flight probe blocks new spawns.
+        yield* TestClock.adjust("20 seconds");
+        const followUp = yield* host.readWithSensors;
+        expect(spawns).toBe(2);
+        expect(followUp.totalMemoryBytes).toBe(4 * GiB);
+        expect(followUp.gpus).toBeUndefined();
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "falls back to native sidecar thermalState on macOS when desktop telemetry is stale",
+    () => {
+      const now = DateTime.makeUnsafe(1_700_000_000_000);
+      const layer = HostResources.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            FileSystem.layerNoop({}),
+            Layer.succeed(HostProcess.Platform, "darwin"),
+            makeHostProbes().layer,
+            NativeTelemetryClient.layerTest({
+              hostSensors: Effect.succeed({
+                thermal: { temperatureCelsius: null, thermalState: "fair" },
+                gpus: [],
+              }),
+            }),
+            DesktopTelemetryReceiver.layerTest({
+              latest: Effect.succeedSome({
+                version: 1,
+                type: "desktopTelemetry",
+                sequence: 1,
+                sampledAtUnixMs: 1_700_000_000_000,
+                electronPid: 42,
+                power: {
+                  source: "electron-main",
+                  idle: "false",
+                  idleSeconds: 0,
+                  locked: "false",
+                  suspended: false,
+                  onBattery: "false",
+                  lowPowerMode: "false",
+                  thermalState: "critical",
+                  stale: true,
+                  updatedAt: now,
+                },
+                speedLimitPercent: Option.some(40),
+                electronProcesses: [],
+              }),
+            }),
+            layerConfig,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "ChildProcess",
+                    method: "spawn",
+                    pathOrDescriptor: "ioreg",
+                  }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const host = yield* HostResources.HostResources;
+        const fiber = yield* Effect.forkChild(host.readWithSensors);
+        yield* TestClock.adjust("200 millis");
+        const snapshot = yield* Fiber.join(fiber);
+        // Stale desktop critical/40% is discarded; falls back to fresh native NSProcessInfo state.
+        expect(snapshot.thermal).toEqual({ temperatureCelsius: null, thermalState: "fair" });
+        expect(snapshot.gpus).toBeUndefined();
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "recovers from Linux sysfs discovery timeout, caps uninterruptible steady-state hangs to one in-flight read, and tracks hottest dual-socket package",
+    () =>
+      Effect.gen(function* () {
+        let slowDiscovery = true;
+        let hangSteadyGpu = false;
+        let gpuBusyReads = 0;
+        const stuckGpuRead = yield* Deferred.make<string>();
+        const dirs: Record<string, ReadonlyArray<string>> = {
+          "/sys/class/hwmon": ["hwmon0", "hwmon1"],
+          "/sys/class/hwmon/hwmon0": ["name", "temp1_input", "temp1_label"],
+          "/sys/class/hwmon/hwmon1": ["name", "temp1_input", "temp1_label"],
+          "/sys/class/drm": ["card0"],
+        };
+        const files: Record<string, string> = {
+          "/proc/self/cgroup": "0::/t3.slice/server.scope\n",
+          "/proc/meminfo": `MemTotal: ${4 * 1024 * 1024} kB\nMemAvailable: ${2 * 1024 * 1024} kB\n`,
+          "/sys/class/hwmon/hwmon0/name": "coretemp\n",
+          "/sys/class/hwmon/hwmon0/temp1_input": "62000\n",
+          "/sys/class/hwmon/hwmon0/temp1_label": "Package id 0\n",
+          "/sys/class/hwmon/hwmon1/name": "coretemp\n",
+          "/sys/class/hwmon/hwmon1/temp1_input": "58000\n",
+          "/sys/class/hwmon/hwmon1/temp1_label": "Package id 1\n",
+          "/sys/class/drm/card0/device/vendor": "0x1002\n",
+          "/sys/class/drm/card0/device/product_name": "AMD Radeon RX 7900 XTX\n",
+          "/sys/class/drm/card0/device/gpu_busy_percent": "25\n",
+        };
+
+        const layer = HostResources.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({
+                exists: () => Effect.succeed(false),
+                readDirectory: (path) =>
+                  slowDiscovery && (path === "/sys/class/hwmon" || path === "/sys/class/drm")
+                    ? Effect.sleep("700 millis").pipe(Effect.as([...(dirs[path] ?? [])]))
+                    : dirs[path]
+                      ? Effect.succeed([...dirs[path]])
+                      : Effect.fail(
+                          PlatformError.systemError({
+                            _tag: "NotFound",
+                            module: "FileSystem",
+                            method: "readDirectory",
+                            pathOrDescriptor: path,
+                          }),
+                        ),
+                readFileString: (path) => {
+                  if (path === "/sys/class/drm/card0/device/gpu_busy_percent") {
+                    gpuBusyReads++;
+                    if (hangSteadyGpu) {
+                      // Simulate an uninterruptible libuv fs read blocked in kernel D-state.
+                      return Deferred.await(stuckGpuRead).pipe(Effect.uninterruptible);
+                    }
+                  }
+                  return path in files
+                    ? Effect.succeed(files[path]!)
+                    : Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "NotFound",
+                          module: "FileSystem",
+                          method: "readFileString",
+                          pathOrDescriptor: path,
+                        }),
+                      );
+                },
+              }),
+              Layer.succeed(HostProcess.Platform, "linux"),
+              makeHostProbes().layer,
+              NativeTelemetryClient.layerTest(),
+              layerConfig,
+              Layer.succeed(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make(() => Effect.die("no subprocess expected")),
+              ),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const host = yield* HostResources.HostResources;
+          // 1. Slow discovery times out at 500ms without poisoning cache permanently.
+          const firstFiber = yield* Effect.forkChild(host.readWithSensors);
+          yield* TestClock.adjust("500 millis");
+          const first = yield* Fiber.join(firstFiber);
+          expect(first.thermal).toBeUndefined();
+          expect(first.gpus).toBeUndefined();
+
+          // 2. Once slow discovery completes and 15s backoff expires, both packages and GPU appear.
+          slowDiscovery = false;
+          yield* TestClock.adjust("16 seconds");
+          const second = yield* host.readWithSensors;
+          expect(second.thermal).toEqual({ temperatureCelsius: 62, label: "Package id 0" });
+          expect(second.gpus?.[0]?.utilization).toBe(0.25);
+          expect(gpuBusyReads).toBe(2); // 1 from slow discovery completing + 1 steady-state read
+
+          // 3. When Package id 1 heats past Package id 0, steady-state polling reports Package id 1;
+          //    and an uninterruptible hung DRM read times out at 500ms without blocking CPU/memory.
+          files["/sys/class/hwmon/hwmon1/temp1_input"] = "84500\n";
+          hangSteadyGpu = true;
+          yield* TestClock.adjust("6 seconds");
+          const thirdFiber = yield* Effect.forkChild(host.readWithSensors);
+          yield* TestClock.adjust("500 millis");
+          const third = yield* Fiber.join(thirdFiber);
+          expect(third.cpuCount).toBe(8);
+          expect(third.thermal).toEqual({ temperatureCelsius: 84.5, label: "Package id 1" });
+          expect(third.gpus).toBeUndefined();
+          expect(gpuBusyReads).toBe(3);
+
+          // 4. Even after transient 15s backoff expires, no new DRM read starts while the hung read
+          //    is still outstanding (prevents exhausting Node's 4-thread libuv pool).
+          yield* TestClock.adjust("16 seconds");
+          const fourth = yield* host.readWithSensors;
+          expect(fourth.cpuCount).toBe(8);
+          expect(fourth.gpus).toBeUndefined();
+          expect(gpuBusyReads).toBe(3);
+
+          // 5. Once the stuck read finally returns and backoff expires, GPU polling recovers.
+          hangSteadyGpu = false;
+          files["/sys/class/drm/card0/device/gpu_busy_percent"] = "40\n";
+          yield* Deferred.succeed(stuckGpuRead, "40\n");
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust("16 seconds");
+          const fifth = yield* host.readWithSensors;
+          expect(fifth.gpus?.[0]?.utilization).toBe(0.4);
+          expect(gpuBusyReads).toBe(4);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "bounds stalled path lookup, retries non-zero exit transiently, re-resolves after absence, and flags exact 64 KiB boundary truncation",
+    () => {
+      let existsMode: "slow" | "absent" | "present" = "slow";
+      let spawnMode: "exit1" | "truncated" | "ok" = "exit1";
+      let spawns = 0;
+      const encoder = new TextEncoder();
+      const fullChunk = new Uint8Array(65_536).fill(0x20);
+      const overflowByte = new Uint8Array([0x20]);
+      const validOutput = encoder.encode("NVIDIA GeForce RTX 4090, 50, 4096, 24576, 61\n");
+
+      const layer = HostResources.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            FileSystem.layerNoop({
+              exists: (path) => {
+                if (existsMode === "slow") {
+                  return Effect.sleep("700 millis").pipe(Effect.as(false));
+                }
+                return Effect.succeed(existsMode === "present" && path === "/usr/bin/nvidia-smi");
+              },
+              readDirectory: () => Effect.succeed([]),
+              readFileString: () =>
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: "",
+                  }),
+                ),
+            }),
+            Layer.succeed(HostProcess.Platform, "linux"),
+            makeHostProbes().layer,
+            NativeTelemetryClient.layerTest(),
+            layerConfig,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => {
+                spawns++;
+                const mode = spawnMode;
+                const code = mode === "exit1" ? 1 : 0;
+                return Effect.succeed(
+                  ChildProcessSpawner.makeHandle({
+                    pid: ChildProcessSpawner.ProcessId(4243),
+                    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+                    exitStatus: Effect.succeed({
+                      _tag: "Exited" as const,
+                      code: ChildProcessSpawner.ExitCode(code),
+                    }),
+                    isRunning: Effect.succeed(false),
+                    kill: () => Effect.void,
+                    unref: Effect.succeed(Effect.void),
+                    stdin: Sink.drain,
+                    stdout:
+                      mode === "exit1"
+                        ? Stream.empty
+                        : mode === "truncated"
+                          ? Stream.make(fullChunk, overflowByte)
+                          : Stream.make(validOutput),
+                    stderr: Stream.empty,
+                    all: Stream.empty,
+                    getInputFd: () => Sink.drain,
+                    getOutputFd: () => Stream.empty,
+                  }),
+                );
+              }),
+            ),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const host = yield* HostResources.HostResources;
+        // 1. Stalled fs.exists times out at 500ms without blocking CPU/memory and uses 15s backoff.
+        const slowFiber = yield* Effect.forkChild(host.readWithSensors);
+        yield* TestClock.adjust("500 millis");
+        const slow = yield* Fiber.join(slowFiber);
+        expect(slow.cpuCount).toBe(8);
+        expect(slow.gpus).toBeUndefined();
+        expect(spawns).toBe(0);
+
+        // 2. Confirmed absence backs off for 5m with 0 spawns.
+        existsMode = "absent";
+        yield* TestClock.adjust("16 seconds");
+        expect((yield* host.readWithSensors).gpus).toBeUndefined();
+        expect(spawns).toBe(0);
+
+        // 3. Binary appears and 5m absent backoff expires -> re-resolves and spawns.
+        //    Non-zero exit code with empty stdout triggers 15s transient backoff (not 5m).
+        existsMode = "present";
+        yield* TestClock.adjust("6 minutes");
+        const exit1Fiber = yield* Effect.forkChild(host.readWithSensors);
+        yield* TestClock.adjust("200 millis");
+        expect((yield* Fiber.join(exit1Fiber)).gpus).toBeUndefined();
+        expect(spawns).toBe(1);
+
+        // 4. Exact 64 KiB + 1 byte output is flagged as truncated -> 15s transient backoff (not 5m).
+        spawnMode = "truncated";
+        yield* TestClock.adjust("16 seconds");
+        expect((yield* host.readWithSensors).gpus).toBeUndefined();
+        expect(spawns).toBe(2);
+
+        // 5. After 16s transient backoff expires, healthy output is picked up immediately.
+        spawnMode = "ok";
+        yield* TestClock.adjust("16 seconds");
+        const recovered = yield* host.readWithSensors;
+        expect(spawns).toBe(3);
+        expect(recovered.gpus?.[0]?.name).toBe("NVIDIA GeForce RTX 4090");
+        expect(recovered.gpus?.[0]?.utilization).toBe(0.5);
+      }).pipe(Effect.provide(layer));
+    },
   );
 });

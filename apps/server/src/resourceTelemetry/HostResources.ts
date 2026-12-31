@@ -26,6 +26,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
@@ -35,6 +36,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as Config from "../config.ts";
 import { fileSystemBlockSize } from "../fileSystemBlockSize.ts";
+import * as DesktopTelemetryReceiver from "./DesktopTelemetryReceiver.ts";
+import { makeHostSensorSampler } from "./hostSensors.ts";
 import { macAgentUsage } from "./Model.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 import { readWindowsFixedDrivesNative, type WindowsFixedDrive } from "./windowsFixedDrives.ts";
@@ -43,6 +46,8 @@ export class HostResources extends Context.Service<
   HostResources,
   {
     readonly read: Effect.Effect<HostResourcesSnapshot>;
+    /** Base snapshot enriched with thermal and GPU/VRAM sensors; demand-driven for Machine Load. */
+    readonly readWithSensors: Effect.Effect<HostResourcesSnapshot>;
     /** Changes only; samples while someone listens. */
     readonly pressure: Stream.Stream<HostPressure>;
     /** The latest pressure, sampling once when nobody listens. */
@@ -712,6 +717,9 @@ const make = Effect.fn("makeHostResources")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const agentScope = yield* AgentScope.AgentScope;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
+  const desktopTelemetry = yield* Effect.serviceOption(
+    DesktopTelemetryReceiver.DesktopTelemetryReceiver,
+  );
   const probes = yield* HostSystemProbes;
   const config = yield* Config.ServerConfig;
   const scope = yield* Scope.Scope;
@@ -1405,6 +1413,21 @@ const make = Effect.fn("makeHostResources")(function* () {
     lookup: (_key: "host") => sample(),
     timeToLive: "5 seconds",
   });
+  const sensors = yield* makeHostSensorSampler({
+    fs,
+    platform,
+    hostEnv,
+    spawner,
+    nativeTelemetry,
+    readDesktopSnapshot: Option.match(desktopTelemetry, {
+      onNone: () => Effect.succeedNone,
+      onSome: (receiver) => receiver.latest,
+    }),
+  });
+  const read = Cache.get(cache, "host");
+  const readWithSensors = Effect.all([read, sensors.read], { concurrency: "unbounded" }).pipe(
+    Effect.map(([base, extra]): HostResourcesSnapshot => ({ ...base, ...extra })),
+  );
   const pressure = yield* Stream.fromEffectSchedule(
     samplePressure(),
     Schedule.spaced(PRESSURE_INTERVAL),
@@ -1415,7 +1438,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const readPressure = Stream.runHead(pressure).pipe(
     Effect.map((latest) => (latest._tag === "Some" ? latest.value : CALM_HOST_PRESSURE)),
   );
-  return HostResources.of({ read: Cache.get(cache, "host"), pressure, readPressure });
+  return HostResources.of({ read, readWithSensors, pressure, readPressure });
 });
 
 export const layer = Layer.effect(HostResources, make());

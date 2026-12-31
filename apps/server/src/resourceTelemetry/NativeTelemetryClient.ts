@@ -1,5 +1,7 @@
 import type { HostPowerSnapshot } from "@t3tools/contracts/background";
 import {
+  type HostGpuSnapshot,
+  type HostThermalSnapshot,
   type ResourceMonitorCapabilities,
   type ResourceMonitorCommand,
   type ResourceMonitorEvent,
@@ -47,6 +49,7 @@ const HANDSHAKE_TIMEOUT = Duration.seconds(5);
 const SAMPLE_REQUEST_TIMEOUT = Duration.seconds(5);
 const PROCESS_TABLE_REQUEST_TIMEOUT = Duration.seconds(5);
 const MEMORY_PRESSURE_REQUEST_TIMEOUT = Duration.seconds(1);
+const HOST_SENSORS_REQUEST_TIMEOUT = Duration.seconds(2);
 const HISTORY_REQUEST_TIMEOUT = Duration.seconds(15);
 const INITIAL_RESTART_DELAY = Duration.millis(500);
 const MAX_RESTART_DELAY = Duration.seconds(10);
@@ -83,7 +86,13 @@ export class NativeTelemetryHandshakeTimedOut extends Schema.TaggedError<NativeT
 class NativeTelemetryRequestTimedOut extends Schema.TaggedError<NativeTelemetryRequestTimedOut>()(
   "NativeTelemetryRequestTimedOut",
   {
-    operation: Schema.Literals(["memoryPressure", "processTable", "readHistory", "sampleNow"]),
+    operation: Schema.Literals([
+      "hostSensors",
+      "memoryPressure",
+      "processTable",
+      "readHistory",
+      "sampleNow",
+    ]),
     timeoutMs: Schema.Number,
   },
 ) {
@@ -184,6 +193,16 @@ export interface NativeTelemetrySnapshot {
   readonly snapshot: ResourceMonitorSnapshotEvent;
 }
 
+export interface NativeHostSensorsReading {
+  readonly thermal: HostThermalSnapshot | null;
+  readonly gpus: ReadonlyArray<HostGpuSnapshot>;
+}
+
+const EMPTY_HOST_SENSORS: NativeHostSensorsReading = {
+  thermal: null,
+  gpus: [],
+};
+
 export class NativeTelemetryClient extends Context.Service<
   NativeTelemetryClient,
   {
@@ -213,6 +232,8 @@ export class NativeTelemetryClient extends Context.Service<
     >;
     /** macOS pressure level (1, 2 or 4), or null where the sidecar cannot read it. */
     readonly memoryPressureLevel: Effect.Effect<number | null, NativeTelemetryClientError>;
+    /** Native thermal/GPU sensors (Windows PDH/DXGI, macOS NSProcessInfo), gated by capability. */
+    readonly hostSensors: Effect.Effect<NativeHostSensorsReading, NativeTelemetryClientError>;
     readonly retry: Effect.Effect<boolean>;
     readonly health: Effect.Effect<NativeTelemetryClientHealth>;
     readonly subscribeHealth: Effect.Effect<
@@ -557,6 +578,9 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
   const pendingPressureLevels = yield* Ref.make(
     new Map<string, Deferred.Deferred<number | null, NativeTelemetryClientError>>(),
   );
+  const pendingHostSensors = yield* Ref.make(
+    new Map<string, Deferred.Deferred<NativeHostSensorsReading, NativeTelemetryClientError>>(),
+  );
   const pendingHistories = yield* Ref.make(new Map<string, PendingHistoryRequest>());
   const historyRing = yield* Ref.make(emptyHistoryRing(-1, "gap", 0));
   const snapshots = yield* PubSub.sliding<NativeTelemetrySnapshot>(8);
@@ -578,6 +602,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     const samples = yield* Ref.getAndSet(pendingSamples, new Map());
     const processTables = yield* Ref.getAndSet(pendingProcessTables, new Map());
     const pressureLevels = yield* Ref.getAndSet(pendingPressureLevels, new Map());
+    const hostSensorsPending = yield* Ref.getAndSet(pendingHostSensors, new Map());
     const histories = yield* Ref.getAndSet(pendingHistories, new Map());
     yield* Ref.set(historyRing, emptyHistoryRing(-1, "gap", 0));
     yield* Effect.forEach(samples.values(), (deferred) => Deferred.fail(deferred, error), {
@@ -589,6 +614,11 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     yield* Effect.forEach(pressureLevels.values(), (deferred) => Deferred.fail(deferred, error), {
       discard: true,
     });
+    yield* Effect.forEach(
+      hostSensorsPending.values(),
+      (deferred) => Deferred.fail(deferred, error),
+      { discard: true },
+    );
     yield* Effect.forEach(histories.values(), (request) => Deferred.fail(request.deferred, error), {
       discard: true,
     });
@@ -699,6 +729,25 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
           ),
           Effect.asVoid,
         );
+      case "hostSensors":
+        return Ref.modify(pendingHostSensors, (pending) => {
+          const next = new Map(pending);
+          const deferred = next.get(event.requestId);
+          next.delete(event.requestId);
+          return [Option.fromUndefinedOr(deferred), next] as const;
+        }).pipe(
+          Effect.flatMap(
+            Option.match({
+              onNone: () => Effect.void,
+              onSome: (deferred) =>
+                Deferred.succeed(deferred, {
+                  thermal: event.thermal ?? null,
+                  gpus: event.gpus ?? [],
+                }),
+            }),
+          ),
+          Effect.asVoid,
+        );
       case "historyChunk":
         return Effect.gen(function* () {
           const latestSnapshot = event.snapshots.at(-1);
@@ -796,9 +845,40 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
           (
             value,
           ): Effect.Effect<
-            ResourceMonitorEvent,
+            ResourceMonitorEvent | null,
             NativeTelemetryProtocolMismatch | NativeTelemetryDecodeFailed
           > => {
+            // Isolate optional hostSensors events before version/schema decoding so malformed
+            // sensor frames never terminate the sidecar stream or fail unrelated commands.
+            if (
+              typeof value === "object" &&
+              value !== null &&
+              Reflect.get(value, "type") === "hostSensors"
+            ) {
+              return decodeMonitorEvent(value).pipe(
+                Effect.catch((cause) => {
+                  const rawId = Reflect.get(value, "requestId");
+                  if (typeof rawId === "string" && rawId.trim().length > 0) {
+                    const requestId = rawId.trim();
+                    return Effect.logWarning(
+                      "Ignoring malformed hostSensors event from resource monitor",
+                      { requestId, cause: String(cause) },
+                    ).pipe(
+                      Effect.as({
+                        version: RESOURCE_MONITOR_PROTOCOL_VERSION,
+                        type: "hostSensors" as const,
+                        requestId,
+                        gpus: [],
+                      }),
+                    );
+                  }
+                  return Effect.logWarning(
+                    "Ignoring malformed uncorrelated hostSensors event from resource monitor",
+                    { cause: String(cause) },
+                  ).pipe(Effect.as(null));
+                }),
+              );
+            }
             const version = eventVersion(value);
             if (version !== undefined && version !== RESOURCE_MONITOR_PROTOCOL_VERSION) {
               return Effect.fail(
@@ -813,7 +893,9 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
             );
           },
         ),
-        Stream.runForEach((event) => processEvent(event, helloDeferred, generation)),
+        Stream.runForEach((event) =>
+          event === null ? Effect.void : processEvent(event, helloDeferred, generation),
+        ),
         Effect.mapError((cause) =>
           isProtocolMismatch(cause) || isDecodeFailed(cause) || isCommandFailed(cause)
             ? cause
@@ -1323,6 +1405,52 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     },
   );
 
+  const hostSensors: NativeTelemetryClient["Service"]["hostSensors"] = Effect.gen(function* () {
+    const current = yield* Ref.get(state);
+    if (!canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
+      return yield* new NativeTelemetryUnavailable({
+        reason: Option.getOrElse(current.lastError, () => "sidecar is not running"),
+      });
+    }
+    const capabilities = Option.getOrUndefined(current.hello)?.capabilities;
+    if (!capabilities?.hostSensors) {
+      return EMPTY_HOST_SENSORS;
+    }
+    const requestId = yield* random
+      .uuidV4()
+      .pipe(
+        Effect.mapError(
+          (cause) => new NativeTelemetryCommandFailed({ operation: "createRequestId", cause }),
+        ),
+      );
+    const deferred = yield* Deferred.make<NativeHostSensorsReading, NativeTelemetryClientError>();
+    yield* Ref.update(pendingHostSensors, (pending) => new Map(pending).set(requestId, deferred));
+    return yield* writeCommand(Option.getOrThrow(current.handle), {
+      version: RESOURCE_MONITOR_PROTOCOL_VERSION,
+      type: "hostSensors",
+      requestId,
+    }).pipe(
+      Effect.andThen(Deferred.await(deferred)),
+      Effect.timeoutOrElse({
+        duration: HOST_SENSORS_REQUEST_TIMEOUT,
+        orElse: () =>
+          Effect.fail(
+            new NativeTelemetryRequestTimedOut({
+              operation: "hostSensors",
+              timeoutMs: Duration.toMillis(HOST_SENSORS_REQUEST_TIMEOUT),
+            }),
+          ),
+      }),
+      Effect.ensuring(
+        Ref.update(pendingHostSensors, (pending) => {
+          const next = new Map(pending);
+          next.delete(requestId);
+          return next;
+        }),
+      ),
+    );
+  });
+
   const health = currentHealth;
 
   return NativeTelemetryClient.of({
@@ -1348,6 +1476,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     processIdentities: processTable("identities"),
     processFootprints: processTable("footprints"),
     memoryPressureLevel,
+    hostSensors,
     retry: Ref.get(state).pipe(
       Effect.flatMap((current) =>
         !canRequestNativeTelemetryRetry(current.status, Option.isSome(current.handle))
@@ -1412,6 +1541,7 @@ export const layerTest = (
         }),
       ),
       memoryPressureLevel: Effect.succeed(null),
+      hostSensors: Effect.succeed(EMPTY_HOST_SENSORS),
       retry: Effect.succeed(false),
       health,
       subscribeHealth:
