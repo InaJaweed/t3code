@@ -203,7 +203,7 @@ describe("ResourceTelemetry", () => {
       const decoder = new TextDecoder();
       const stdoutQueue = yield* Queue.unbounded<Uint8Array>();
       const exitDeferred = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
-      const emit = (event: ResourceMonitorEvent) =>
+      const emit = (event: ResourceMonitorEvent | Record<string, unknown>) =>
         Queue.offer(stdoutQueue, encoder.encode(`${JSON.stringify(event)}\n`));
 
       const spawner = ChildProcessSpawner.make(() =>
@@ -413,5 +413,126 @@ describe("ResourceTelemetry", () => {
         expect(requestedWindows).toEqual([60 * 60_000]);
       }).pipe(Effect.scoped, Effect.provide(layerClient));
     }),
+  );
+
+  it.effect(
+    "gates hostSensors on hello capabilities and isolates malformed sensor payloads from monitor health",
+    () =>
+      Effect.gen(function* () {
+        let hostSensorsCalls = 0;
+        const { layerClient: legacyLayer, emit: emitLegacy } = yield* makeMockNativeTelemetryLayer(
+          "t3code-native-legacy-sensors-",
+          (parsed) =>
+            Effect.sync(() => {
+              if (parsed.type === "hostSensors") hostSensorsCalls++;
+            }),
+        );
+
+        yield* Effect.gen(function* () {
+          const client = yield* NativeTelemetryClient.NativeTelemetryClient;
+          const healthSub = yield* client.subscribeHealth;
+          // Legacy v3 hello without hostSensors capability.
+          yield* emitLegacy(TEST_HELLO_EVENT);
+          yield* healthSub.changes.pipe(
+            Stream.filter((health) => health.status === "healthy"),
+            Stream.runHead,
+          );
+          const reading = yield* client.hostSensors;
+          expect(reading).toEqual({ thermal: null, gpus: [] });
+          expect(hostSensorsCalls).toBe(0);
+        }).pipe(Effect.scoped, Effect.provide(legacyLayer));
+
+        let nextMalformed = true;
+        const sensorRequest = yield* Deferred.make<string>();
+        const secondSensorRequest = yield* Deferred.make<string>();
+        const pressureRequest = yield* Deferred.make<string>();
+        const { layerClient, emit } = yield* makeMockNativeTelemetryLayer(
+          "t3code-native-host-sensors-",
+          (parsed): Effect.Effect<void> =>
+            Effect.gen(function* () {
+              if (parsed.type === "memoryPressure" && typeof parsed.requestId === "string") {
+                yield* Deferred.succeed(pressureRequest, parsed.requestId);
+              }
+              if (parsed.type === "hostSensors" && typeof parsed.requestId === "string") {
+                if (nextMalformed) {
+                  nextMalformed = false;
+                  yield* Deferred.succeed(sensorRequest, parsed.requestId);
+                } else {
+                  yield* Deferred.succeed(secondSensorRequest, parsed.requestId);
+                }
+              }
+            }),
+        );
+
+        yield* Effect.gen(function* () {
+          const client = yield* NativeTelemetryClient.NativeTelemetryClient;
+          const healthSub = yield* client.subscribeHealth;
+          yield* emit({
+            ...TEST_HELLO_EVENT,
+            capabilities: { ...TEST_HELLO_EVENT.capabilities, hostSensors: true },
+          });
+          yield* healthSub.changes.pipe(
+            Stream.filter((health) => health.status === "healthy"),
+            Stream.runHead,
+          );
+
+          // Uncorrelated malformed hostSensors frames (bad version / missing requestId) must not
+          // disturb a concurrent unrelated memoryPressure request or restart the monitor.
+          const pressureFiber = yield* Effect.forkChild(client.memoryPressureLevel);
+          const pressureId = yield* Deferred.await(pressureRequest);
+          yield* emit({ version: 99, type: "hostSensors", requestId: 12345 });
+          yield* emit({ version: 3, type: "hostSensors" });
+          yield* emit({
+            version: 3,
+            type: "memoryPressure",
+            requestId: pressureId,
+            level: 2,
+          });
+          expect(yield* Fiber.join(pressureFiber)).toBe(2);
+
+          const degradedFiber = yield* Effect.forkChild(client.hostSensors);
+          const firstRequestId = yield* Deferred.await(sensorRequest);
+          // Out-of-range utilization and blank GPU name must be isolated, not crash the stream.
+          yield* emit({
+            version: 3,
+            type: "hostSensors",
+            requestId: firstRequestId,
+            gpus: [{ name: "   ", utilization: 99, memoryUsedBytes: -1, memoryTotalBytes: 0 }],
+          });
+          const degraded = yield* Fiber.join(degradedFiber);
+          expect(degraded).toEqual({ thermal: null, gpus: [] });
+
+          // Monitor stays healthy and serves subsequent valid sensor requests.
+          const healthyFiber = yield* Effect.forkChild(client.hostSensors);
+          const secondRequestId = yield* Deferred.await(secondSensorRequest);
+          yield* emit({
+            version: 3,
+            type: "hostSensors",
+            requestId: secondRequestId,
+            thermal: { temperatureCelsius: 63.5, label: "CPU" },
+            gpus: [
+              {
+                name: "RTX 4090",
+                utilization: 0.4,
+                memoryUsedBytes: 1024,
+                memoryTotalBytes: 4096,
+              },
+            ],
+          });
+          const healthy = yield* Fiber.join(healthyFiber);
+          expect(healthy).toEqual({
+            thermal: { temperatureCelsius: 63.5, label: "CPU" },
+            gpus: [
+              {
+                name: "RTX 4090",
+                utilization: 0.4,
+                memoryUsedBytes: 1024,
+                memoryTotalBytes: 4096,
+              },
+            ],
+          });
+          expect((yield* client.health).status).toBe("healthy");
+        }).pipe(Effect.scoped, Effect.provide(layerClient));
+      }),
   );
 });

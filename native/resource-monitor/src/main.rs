@@ -1,7 +1,10 @@
+mod host_sensors;
+
+use host_sensors::{HostGpuSample, HostSensorsReading, HostThermalSample};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufWriter, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{
@@ -89,6 +92,10 @@ enum Command {
         version: u32,
         request_id: String,
     },
+    HostSensors {
+        version: u32,
+        request_id: String,
+    },
     Shutdown {
         version: u32,
     },
@@ -105,6 +112,7 @@ impl Command {
             | Self::ProcessTable { version, .. }
             | Self::ReadHistory { version, .. }
             | Self::MemoryPressure { version, .. }
+            | Self::HostSensors { version, .. }
             | Self::Shutdown { version } => *version,
         }
     }
@@ -113,6 +121,13 @@ impl Command {
 enum Input {
     Command(Command),
     Invalid(String),
+    Eof,
+}
+
+enum LoopEvent {
+    Input(Input),
+    #[cfg(any(target_os = "windows", test))]
+    HostSensorsReady(String, HostSensorsReading),
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +142,7 @@ struct Capabilities {
     process_tree: bool,
     process_identities: bool,
     process_footprints: bool,
+    host_sensors: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +154,18 @@ struct MemoryPressureEvent<'a> {
     request_id: &'a str,
     /// macOS `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical.
     level: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostSensorsEvent<'a> {
+    version: u32,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thermal: Option<&'a HostThermalSample>,
+    gpus: &'a [HostGpuSample],
 }
 
 #[derive(Debug, Serialize)]
@@ -1084,17 +1112,105 @@ fn clamp_sample_interval(sample_interval_ms: u64) -> Option<Duration> {
     })
 }
 
-fn spawn_input_reader() -> Receiver<Input> {
-    let (sender, receiver) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+// Only Windows PDH/DXGI can block on driver calls; run it on a lazy single-flight worker thread.
+#[cfg(any(target_os = "windows", test))]
+struct SensorWorker {
+    trigger: Option<mpsc::SyncSender<String>>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reply_tx: mpsc::SyncSender<LoopEvent>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl SensorWorker {
+    fn new(reply_tx: mpsc::SyncSender<LoopEvent>) -> Self {
+        Self {
+            trigger: None,
+            busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reply_tx,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn request(&mut self, request_id: String, writer: &mut impl Write) -> io::Result<()> {
+        self.request_with_sampler(request_id, writer, || {
+            let mut sampler = host_sensors::WindowsSensorSampler::new();
+            move || sampler.sample()
+        })
+    }
+
+    fn request_with_sampler<F, S>(
+        &mut self,
+        request_id: String,
+        writer: &mut impl Write,
+        make_sampler: F,
+    ) -> io::Result<()>
+    where
+        F: FnOnce() -> S + Send + 'static,
+        S: FnMut() -> HostSensorsReading + 'static,
+    {
+        use std::sync::atomic::Ordering;
+
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return write_host_sensors(writer, &request_id, &HostSensorsReading::default());
+        }
+        if self.trigger.is_none() {
+            let (trigger_tx, trigger_rx) = mpsc::sync_channel::<String>(1);
+            let reply_tx = self.reply_tx.clone();
+            let busy = std::sync::Arc::clone(&self.busy);
+            thread::spawn(move || {
+                let mut sample = make_sampler();
+                while let Ok(id) = trigger_rx.recv() {
+                    let reading = sample();
+                    busy.store(false, Ordering::Release);
+                    if reply_tx
+                        .send(LoopEvent::HostSensorsReady(id, reading))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                busy.store(false, Ordering::Release);
+            });
+            self.trigger = Some(trigger_tx);
+        }
+        if let Some(trigger) = self.trigger.as_ref()
+            && trigger.try_send(request_id.clone()).is_err()
+        {
+            self.busy.store(false, Ordering::Release);
+            write_host_sensors(writer, &request_id, &HostSensorsReading::default())?;
+        }
+        Ok(())
+    }
+}
+
+fn write_host_sensors(
+    writer: &mut impl Write,
+    request_id: &str,
+    reading: &HostSensorsReading,
+) -> io::Result<()> {
+    write_event(
+        writer,
+        &HostSensorsEvent {
+            version: PROTOCOL_VERSION,
+            event_type: "hostSensors",
+            request_id,
+            thermal: reading.thermal.as_ref(),
+            gpus: &reading.gpus,
+        },
+    )
+}
+
+fn spawn_input_reader(sender: mpsc::SyncSender<LoopEvent>) {
     thread::spawn(move || {
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
             let line = match line {
                 Ok(line) => line,
                 Err(error) => {
-                    let _ = sender.send(Input::Invalid(format!(
+                    let _ = sender.send(LoopEvent::Input(Input::Invalid(format!(
                         "failed reading command stream: {error}"
-                    )));
+                    ))));
+                    let _ = sender.send(LoopEvent::Input(Input::Eof));
                     return;
                 }
             };
@@ -1103,13 +1219,18 @@ fn spawn_input_reader() -> Receiver<Input> {
             }
             match serde_json::from_str::<Command>(&line) {
                 Ok(command) => {
-                    if sender.send(Input::Command(command)).is_err() {
+                    if sender
+                        .send(LoopEvent::Input(Input::Command(command)))
+                        .is_err()
+                    {
                         return;
                     }
                 }
                 Err(error) => {
                     if sender
-                        .send(Input::Invalid(format!("invalid command: {error}")))
+                        .send(LoopEvent::Input(Input::Invalid(format!(
+                            "invalid command: {error}"
+                        ))))
                         .is_err()
                     {
                         return;
@@ -1117,8 +1238,8 @@ fn spawn_input_reader() -> Receiver<Input> {
                 }
             }
         }
+        let _ = sender.send(LoopEvent::Input(Input::Eof));
     });
-    receiver
 }
 
 fn sample_now_deadline(
@@ -1241,11 +1362,19 @@ fn main() -> io::Result<()> {
                 process_tree: true,
                 process_identities: cfg!(target_os = "macos"),
                 process_footprints: cfg!(target_os = "macos"),
+                host_sensors: cfg!(any(target_os = "windows", target_os = "macos")),
             },
         },
     )?;
 
-    let receiver = spawn_input_reader();
+    let (event_tx, receiver) = mpsc::sync_channel::<LoopEvent>(INPUT_QUEUE_CAPACITY);
+    #[cfg(target_os = "windows")]
+    let mut sensors = {
+        spawn_input_reader(event_tx.clone());
+        SensorWorker::new(event_tx)
+    };
+    #[cfg(not(target_os = "windows"))]
+    spawn_input_reader(event_tx);
     let mut collector = Collector::new();
     let mut history = HistoryRecorder::default();
     let mut config: Option<CollectorConfig> = None;
@@ -1276,10 +1405,15 @@ fn main() -> io::Result<()> {
             .unwrap_or(Duration::from_secs(60));
 
         match receiver.recv_timeout(timeout) {
-            Ok(Input::Invalid(message)) => {
+            #[cfg(any(target_os = "windows", test))]
+            Ok(LoopEvent::HostSensorsReady(request_id, reading)) => {
+                write_host_sensors(&mut writer, &request_id, &reading)?;
+            }
+            Ok(LoopEvent::Input(Input::Eof)) => return Ok(()),
+            Ok(LoopEvent::Input(Input::Invalid(message))) => {
                 write_error(&mut writer, "invalid-command", message, true)?;
             }
-            Ok(Input::Command(command)) => {
+            Ok(LoopEvent::Input(Input::Command(command))) => {
                 if command.version() != PROTOCOL_VERSION {
                     write_error(
                         &mut writer,
@@ -1426,6 +1560,22 @@ fn main() -> io::Result<()> {
                                 request_id: &request_id,
                                 level: memory_pressure_level(),
                             },
+                        )?;
+                    }
+                    Command::HostSensors { request_id, .. } => {
+                        #[cfg(target_os = "windows")]
+                        sensors.request(request_id, &mut writer)?;
+                        #[cfg(target_os = "macos")]
+                        write_host_sensors(
+                            &mut writer,
+                            &request_id,
+                            &host_sensors::sample_macos(),
+                        )?;
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                        write_host_sensors(
+                            &mut writer,
+                            &request_id,
+                            &HostSensorsReading::default(),
                         )?;
                     }
                     Command::Shutdown { .. } => return Ok(()),
@@ -1981,5 +2131,82 @@ mod tests {
             ),
             Some(deadline)
         );
+    }
+
+    #[test]
+    fn decodes_host_sensors_command_and_does_not_block_other_events_when_stalled() {
+        let command: Command =
+            serde_json::from_str(r#"{"version":3,"type":"hostSensors","requestId":"sensors-1"}"#)
+                .unwrap();
+        assert!(
+            matches!(command, Command::HostSensors { ref request_id, .. } if request_id == "sensors-1")
+        );
+
+        let (tx, rx) = mpsc::sync_channel::<LoopEvent>(16);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let mut worker = SensorWorker::new(tx.clone());
+        let mut output = Vec::<u8>::new();
+
+        worker
+            .request_with_sampler("req-1".to_owned(), &mut output, move || {
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    HostSensorsReading {
+                        thermal: Some(HostThermalSample {
+                            temperature_celsius: Some(62.5),
+                            label: Some("CPU".to_owned()),
+                            thermal_state: None,
+                            throttled: None,
+                        }),
+                        gpus: Vec::new(),
+                    }
+                }
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // A second request arriving while the worker is already sampling immediately gets an empty
+        // correlated response instead of queuing behind the stalled sampler.
+        worker
+            .request_with_sampler("req-2".to_owned(), &mut output, || {
+                move || HostSensorsReading::default()
+            })
+            .unwrap();
+
+        tx.send(LoopEvent::Input(Input::Command(Command::MemoryPressure {
+            version: PROTOCOL_VERSION,
+            request_id: "pressure-while-stalled".to_owned(),
+        })))
+        .unwrap();
+
+        // Main loop receives the unrelated command immediately without waiting on the sensor thread.
+        let event = rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        assert!(matches!(
+            event,
+            LoopEvent::Input(Input::Command(Command::MemoryPressure { .. }))
+        ));
+
+        release_tx.send(()).unwrap();
+        let completed = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        match completed {
+            LoopEvent::HostSensorsReady(id, reading) => {
+                write_host_sensors(&mut output, &id, &reading).unwrap();
+            }
+            _ => panic!("expected HostSensorsReady"),
+        }
+
+        let lines = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["requestId"], "req-2");
+        assert!(lines[0].get("thermal").is_none());
+        assert_eq!(lines[1]["requestId"], "req-1");
+        assert_eq!(lines[1]["thermal"]["temperatureCelsius"], 62.5);
+        assert!(lines[1]["thermal"].get("thermalState").is_none());
     }
 }

@@ -7,7 +7,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { HostPowerSnapshot } from "./background.ts";
+import { HostPowerSnapshot, HostPowerThermalState } from "./background.ts";
 import { DesktopUpdateChannelSchema, DesktopUpdateStateSchema } from "./ipc.ts";
 
 export const RESOURCE_MONITOR_PROTOCOL_VERSION = 3 as const;
@@ -134,6 +134,42 @@ export const HostDiskSnapshot = Schema.Struct({
 });
 export type HostDiskSnapshot = typeof HostDiskSnapshot.Type;
 
+export const HostThermalSnapshot = Schema.Struct({
+  /** Primary CPU/package/SoC temperature in °C; null when only OS thermal state is known. */
+  temperatureCelsius: Schema.NullOr(
+    Schema.Number.check(Schema.isBetween({ minimum: -50, maximum: 200 })),
+  ),
+  /** Sensor or thermal zone label when known (e.g. `Package id 0`, `Tctl`). */
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+  /** OS-reported thermal pressure state when known (primarily macOS). */
+  thermalState: Schema.optionalKey(HostPowerThermalState),
+  /** OS-reported CPU speed limit percentage (0–100) when known (primarily macOS). */
+  speedLimitPercent: Schema.optionalKey(
+    Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  ),
+  /** True when the host reports active thermal throttling (e.g. Windows PDH Throttle Reasons > 0). */
+  throttled: Schema.optionalKey(Schema.Boolean),
+});
+export type HostThermalSnapshot = typeof HostThermalSnapshot.Type;
+
+export const HostGpuSnapshot = Schema.Struct({
+  /** GPU model or adapter name. */
+  name: TrimmedNonEmptyString,
+  /** GPU engine utilization as a fraction from 0 to 1; null when unreadable. */
+  utilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
+  /** Dedicated or active GPU memory used in bytes; null when unreadable. */
+  memoryUsedBytes: Schema.NullOr(NonNegativeInt),
+  /** Dedicated GPU memory capacity in bytes; null when unreadable or unified memory. */
+  memoryTotalBytes: Schema.NullOr(NonNegativeInt),
+  /** GPU temperature in °C when readable. */
+  temperatureCelsius: Schema.optionalKey(
+    Schema.Number.check(Schema.isBetween({ minimum: -50, maximum: 200 })),
+  ),
+  /** True on unified-memory GPUs (e.g. Apple Silicon) that share system RAM. */
+  unifiedMemory: Schema.optionalKey(Schema.Boolean),
+});
+export type HostGpuSnapshot = typeof HostGpuSnapshot.Type;
+
 export const HostResourcesSnapshot = Schema.Struct({
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
@@ -145,6 +181,10 @@ export const HostResourcesSnapshot = Schema.Struct({
   diskTotalBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   /** Mounted local storage volumes on the host; absent from older servers or when unreadable. */
   disks: Schema.optionalKey(Schema.Array(HostDiskSnapshot)),
+  /** Host CPU/SoC thermal snapshot; absent from older servers or when unreadable. */
+  thermal: Schema.optionalKey(HostThermalSnapshot),
+  /** Readable GPUs on the host; absent from older servers or when none are readable. */
+  gpus: Schema.optionalKey(Schema.Array(HostGpuSnapshot)),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 
@@ -201,6 +241,7 @@ export const ResourceMonitorCapabilities = Schema.Struct({
   processTree: Schema.Boolean,
   processIdentities: Schema.optionalKey(Schema.Boolean),
   processFootprints: Schema.optionalKey(Schema.Boolean),
+  hostSensors: Schema.optionalKey(Schema.Boolean),
 });
 export type ResourceMonitorCapabilities = typeof ResourceMonitorCapabilities.Type;
 
@@ -286,6 +327,13 @@ export const ResourceMonitorMemoryPressureCommand = Schema.Struct({
 });
 export type ResourceMonitorMemoryPressureCommand = typeof ResourceMonitorMemoryPressureCommand.Type;
 
+export const ResourceMonitorHostSensorsCommand = Schema.Struct({
+  version: Schema.Literal(RESOURCE_MONITOR_PROTOCOL_VERSION),
+  type: Schema.Literal("hostSensors"),
+  requestId: TrimmedNonEmptyString,
+});
+export type ResourceMonitorHostSensorsCommand = typeof ResourceMonitorHostSensorsCommand.Type;
+
 export const ResourceMonitorShutdownCommand = Schema.Struct({
   version: Schema.Literal(RESOURCE_MONITOR_PROTOCOL_VERSION),
   type: Schema.Literal("shutdown"),
@@ -301,6 +349,7 @@ export const ResourceMonitorCommand = Schema.Union([
   ResourceMonitorProcessTableCommand,
   ResourceMonitorReadHistoryCommand,
   ResourceMonitorMemoryPressureCommand,
+  ResourceMonitorHostSensorsCommand,
   ResourceMonitorShutdownCommand,
 ]);
 export type ResourceMonitorCommand = typeof ResourceMonitorCommand.Type;
@@ -367,6 +416,15 @@ export const ResourceMonitorMemoryPressureEvent = Schema.Struct({
 });
 export type ResourceMonitorMemoryPressureEvent = typeof ResourceMonitorMemoryPressureEvent.Type;
 
+export const ResourceMonitorHostSensorsEvent = Schema.Struct({
+  version: Schema.Literal(RESOURCE_MONITOR_PROTOCOL_VERSION),
+  type: Schema.Literal("hostSensors"),
+  requestId: TrimmedNonEmptyString,
+  thermal: Schema.optionalKey(HostThermalSnapshot),
+  gpus: Schema.optionalKey(Schema.Array(HostGpuSnapshot)),
+});
+export type ResourceMonitorHostSensorsEvent = typeof ResourceMonitorHostSensorsEvent.Type;
+
 export const ResourceMonitorErrorEvent = Schema.Struct({
   version: Schema.Literal(RESOURCE_MONITOR_PROTOCOL_VERSION),
   type: Schema.Literal("error"),
@@ -382,6 +440,7 @@ export const ResourceMonitorEvent = Schema.Union([
   ResourceMonitorProcessTableEvent,
   ResourceMonitorHistoryChunkEvent,
   ResourceMonitorMemoryPressureEvent,
+  ResourceMonitorHostSensorsEvent,
   ResourceMonitorErrorEvent,
 ]);
 export type ResourceMonitorEvent = typeof ResourceMonitorEvent.Type;

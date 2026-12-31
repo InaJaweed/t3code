@@ -150,6 +150,7 @@
     "./authorization": "./src/authorization/index.ts",
     "./connect-device-notices": "./src/connectDeviceNotices.ts",
     "./host-pressure-dismissals": "./src/hostPressureDismissals.ts",
+    "./host-resources": "./src/hostResources.ts",
     "./host-storage": "./src/hostStorage.ts",
     "./app-store": "./src/appStore.ts",
     "./github-star-prompt": "./src/githubStarPrompt.ts",

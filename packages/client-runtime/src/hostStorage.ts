@@ -2,7 +2,8 @@ import type { HostDiskSnapshot, HostResourcesSnapshot } from "@t3tools/contracts
 
 export const percentOf = (fraction: number) => Math.round(Math.max(0, Math.min(1, fraction)) * 100);
 
-const percentUsed = (used: number, total: number) => (total > 0 ? percentOf(used / total) : 0);
+export const percentUsed = (used: number, total: number) =>
+  total > 0 ? percentOf(used / total) : 0;
 
 const WINDOWS_DRIVE_ROOT = /^([A-Za-z]):\\?$/;
 
